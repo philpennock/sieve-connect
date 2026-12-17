@@ -205,6 +205,7 @@ my $dump_tls_information = 0;
 my $opt_version_req = 0;
 my $ignore_server_version = 0;
 my $no_srv = 0;
+my $implicit_tls = 0;
 my ($server, $realm);
 my $net_domain = AF_UNSPEC;
 my $action = 'command-loop';
@@ -217,6 +218,7 @@ GetOptions(
 	"server|s=s"	=> \$server,
 	"port|p=s"	=> \$port, # not num, allow service names
 	"nosrv"		=> \$no_srv,
+	"implicit-tls"	=> \$implicit_tls,
 	"user|u=s"	=> \$user,
 	"realm|r=s"	=> \$realm,
 	"authzid|authname|a=s"	=> \$authzid, # authname for sieveshell compat
@@ -630,7 +632,6 @@ sub parse_capabilities
 		$Authen::SASL::Perl::EXTERNAL::{_order} = sub { 10 };
 	}
 }
-parse_capabilities $sock;
 
 my $tls_bitlength = -1;
 
@@ -662,6 +663,7 @@ sub handle_capa_STARTTLS
 			}
 			# to be at this line of code, in theory the invoker must have explictly set --clearchan
 			# (--notlsverify would skip this entire block).
+			die("implicit TLS requested, no TLS verification possible\n") if $implicit_tls;
 			return 0;
 		}
 
@@ -691,9 +693,11 @@ sub handle_capa_STARTTLS
 
 	} # DEBUGGING
 
-	ssend $sock, "STARTTLS";
-	sget $sock;
-	die "STARTTLS request rejected: $_\n" unless /^OK\b/;
+	unless ($implicit_tls) {
+		ssend $sock, "STARTTLS";
+		sget $sock;
+		die "STARTTLS request rejected: $_\n" unless /^OK\b/;
+	}
 	IO::Socket::SSL->start_SSL($sock, %ssl_options) or do {
 		my $e = IO::Socket::SSL::errstr();
 		die "STARTTLS promotion failed: $e\n";
@@ -800,7 +804,10 @@ sub handle_capa_STARTTLS
 	    }
 	}
 
-	if ($use_noop) {
+	if ($implicit_tls) {
+		parse_capabilities($sock,
+			external_first	=> $prioritise_auth_external);
+	} elsif ($use_noop) {
 		my $noop_tag = "STARTTLS-RESYNC-CAPA";
 		ssend $sock, qq{NOOP "$noop_tag"};
 		parse_capabilities($sock,
@@ -823,8 +830,13 @@ sub handle_capa_STARTTLS
 }
 
 my $tls_was_setup_okay = 0;
-if (exists $capa{STARTTLS}) {
+if ($implicit_tls) {
 	$tls_was_setup_okay = handle_capa_STARTTLS();
+} else {
+	parse_capabilities $sock;
+	if (exists $capa{STARTTLS}) {
+		$tls_was_setup_okay = handle_capa_STARTTLS();
+	}
 }
 
 if ($forbid_clearchan and not $tls_was_setup_okay) {
